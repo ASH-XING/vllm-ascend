@@ -146,7 +146,7 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     # object must stay clean, or the target's sample() resolves the
     # draft-scale dyn (rows > dyn -> ValueError, the Q6 crash). The copy
     # also keeps the head-level row pad for the draft calls: the draft head
-    # rows are the REAL num_reqs * num_query_per_req per rank (NOT the
+    # rows are the REAL num_reqs * num_speculative_steps per rank (NOT the
     # padded-batch rows -- the first NPU retest of the skip-based fix
     # logged rows=28/21/14 on an 18-req batch and hung HCCL after a few
     # minutes of desynced all_gathers). Default False ("not shared / not
@@ -202,9 +202,10 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
     ) -> torch.Tensor:
         """Run the DFlash draft backbone and publish the draft LM-head
         capacity before this step's head call. DFlash drafts
-        ``num_query_per_req`` query tokens per request and the head samples
-        ``num_speculative_steps`` of them, so the synced max query rows
-        already cover the head rows and are the capacity."""
+        ``num_query_per_req`` query tokens per request while the head
+        samples only ``num_speculative_steps`` of them, so the publish
+        converts the synced max query rows from the (k+1)-token query
+        basis to the head's k-rows-per-request sampling basis."""
         output = super()._run_model(
             num_tokens,
             attn_metadata,
@@ -212,7 +213,11 @@ class AscendDFlashSpeculator(LmheadTPDraftSamplingMixin, DFlashSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        self._lmhead_tp_publish_draft_capacity(num_tokens_across_dp, tokens_per_req=self.num_query_per_req)
+        self._lmhead_tp_publish_draft_capacity(
+            num_tokens_across_dp,
+            tokens_per_req=self.num_query_per_req,
+            rows_per_req=self.num_speculative_steps,
+        )
         return output
 
     def build_draft_attn_metadatas(self, num_reqs_padded, seq_lens_cpu_upper_bound):

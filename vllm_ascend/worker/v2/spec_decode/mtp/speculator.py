@@ -86,7 +86,11 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
             # live in the copy's own __dict__. The loader replaced the
             # constructor's head (which carried the static capacity), so
             # re-attach the static bound on every decoupled copy.
-            static_capacity = lmhead_tp_max_num_logits(self.max_num_reqs, self.num_speculative_steps + 1)
+            # The static bound rides the head's own row basis — one sampled
+            # row per request per MTP layer — not the autoregressive (k+1)
+            # basis (a 1-layer MTP static was (k+1)x loose).
+            num_mtp_layers = mtp_model.num_mtp_layers
+            static_capacity = lmhead_tp_max_num_logits(self.max_num_reqs, num_mtp_layers)
             for shared_head, head in layer_heads:
                 if id(head) in target_module_ids:
                     shared_head.head = copy.copy(head)
@@ -94,8 +98,8 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
                     lmhead_tp_tag_role(shared_head.head, f"draft-{type(self).__name__}")
                     lmhead_tp_stamp_publish(
                         shared_head.head,
-                        source="static_inject.max_num_seqs*(spec_steps+1)",
-                        detail=f"{self.max_num_reqs}*{self.num_speculative_steps + 1}",
+                        source="static_inject.max_num_seqs*mtp_layers",
+                        detail=f"{self.max_num_reqs}*{num_mtp_layers}",
                         value=static_capacity,
                         dynamic=False,
                     )
@@ -124,14 +128,22 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run the MTP draft backbone and publish the draft LM-head capacity.
 
-        ``num_tokens_across_dp`` is synchronized with one token per request, so
-        its max is the group-agreed request count. Each MTP layer emits one
-        logits row per request, so the draft-head row capacity every rank must
-        feed is ``max_reqs_across_dp * num_mtp_layers``. Publish it on every
-        layer's head before the layer's compute_logits runs in this same step.
-        The MTP model may expose its layer module directly (``self.model.layers``)
-        or through an inner ``model`` (DeepSeek-V4: ``self.model.model.layers``),
-        so resolve it tolerantly to cover every MTP family.
+        Each MTP layer samples one logits row per request, so the draft-head
+        row capacity every rank must feed is ``max_reqs_across_dp *
+        num_mtp_layers``. The synced rows themselves ride the target's query
+        basis — the draft prefill reuses the target's (k+1)-token verify sync
+        or a prefill chunk's token count (up to max_num_scheduled_tokens),
+        and only the decode sub-steps carry one row per request — so the
+        publish converts to the request basis via the propose-stashed
+        DP-agreed request count, and without a stash (capture clears it; a
+        stale stash exceeds the synced rows) clamps the synced max to
+        max_num_reqs: the fallback can never exceed the static bound, so no
+        graph can bake a chunk-scale head shape. Publish it on every
+        layer's head before the layer's compute_logits runs in this same
+        step. The MTP model may expose its layer module directly
+        (``self.model.layers``) or through an inner ``model`` (DeepSeek-V4:
+        ``self.model.model.layers``), so resolve it tolerantly to cover
+        every MTP family.
         """
         hidden_states = super()._run_model(
             num_tokens,
@@ -149,16 +161,33 @@ class AscendMTPSpeculator(AscendTargetDependentARSpeculator, MTPSpeculator):
             return hidden_states
         assert mtp_model is not None
         if num_tokens_across_dp is not None and num_tokens_across_dp.numel() > 0:
-            max_reqs_across_dp = int(num_tokens_across_dp.max().item())
+            max_synced_rows = int(num_tokens_across_dp.max().item())
             num_mtp_layers = mtp_model.num_mtp_layers
-            draft_capacity = max_reqs_across_dp * num_mtp_layers
+            # The propose-stashed DP-agreed request count is the tightest
+            # group-uniform bound in every phase (the synced rows ride the
+            # target's verify/prefill-chunk token basis). The guard ignores a
+            # stale stash (a valid request count can never exceed this
+            # round's synced rows) so it cannot publish a desynced capacity;
+            # without a stash (capture clears it) clamp to the config-derived
+            # max_num_reqs so the fallback never exceeds the static bound.
+            uniform_reqs = self._lmhead_tp_uniform_num_reqs
+            if uniform_reqs is not None and uniform_reqs <= max_synced_rows:
+                max_reqs_across_dp = uniform_reqs
+                source = "stashed_reqs*mtp_layers"
+                detail = f"{uniform_reqs}*{num_mtp_layers}"
+            else:
+                max_reqs_across_dp = min(max_synced_rows, self.max_num_reqs)
+                source = "min(synced_rows,max_num_reqs)*mtp_layers"
+                detail = f"min({max_synced_rows},{self.max_num_reqs})*{num_mtp_layers}"
+            # Keep a non-empty collective shape for zero-row dummy rounds.
+            draft_capacity = max(max_reqs_across_dp, 1) * num_mtp_layers
             for layer in layers.values():
                 layer.shared_head.head._lmhead_tp_dynamic_capacity = draft_capacity
                 lmhead_tp_tag_role(layer.shared_head.head, f"draft-{type(self).__name__}")
                 lmhead_tp_stamp_publish(
                     layer.shared_head.head,
-                    source="synced_max_reqs*mtp_layers",
-                    detail=f"{max_reqs_across_dp}*{num_mtp_layers}",
+                    source=source,
+                    detail=detail,
                     value=draft_capacity,
                 )
         else:

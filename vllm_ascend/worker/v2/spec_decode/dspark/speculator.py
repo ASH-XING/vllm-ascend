@@ -41,12 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
-from vllm_ascend.utils import (
-    lmhead_tp_enable,
-    lmhead_tp_stamp_publish,
-    lmhead_tp_tag_role,
-    vllm_version_is,
-)
+from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
@@ -401,9 +396,17 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
         )
         # lmhead TP: publish the per-step draft-head capacity before this
         # step's head call so the DSpark LM-head collectives use the
-        # group-agreed dynamic row bound. The PCP replica broadcast moved to
-        # the propose tail (upstream PCPManager.sync_drafts).
-        self._lmhead_tp_publish_dspark_draft_capacity(num_tokens_across_dp)
+        # group-agreed dynamic row bound. The synced rows ride the draft's
+        # query basis while the head samples num_speculative_steps rows per
+        # request, so the shared mixin publish converts between the two (the
+        # identity when upstream builds num_query_per_req == steps). The PCP
+        # replica broadcast moved to the propose tail (upstream
+        # PCPManager.sync_drafts).
+        self._lmhead_tp_publish_draft_capacity(
+            num_tokens_across_dp,
+            tokens_per_req=self.num_query_per_req,
+            rows_per_req=self.num_speculative_steps,
+        )
         return hidden_states
 
     def propose(
@@ -494,47 +497,3 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
                 pcp_group.broadcast(logits, src=0)
                 self.draft_logits[input_batch.idx_mapping] = logits
         return draft_tokens
-
-    def _lmhead_tp_publish_dspark_draft_capacity(self, num_tokens_across_dp: torch.Tensor | None) -> None:
-        """Publish the per-step DSpark draft LM-head capacity.
-
-        ``num_tokens_across_dp`` is the group-agreed per-rank query token count
-        (``max_reqs_across_dp * num_query_per_req``, see upstream
-        ``_build_uniform_batch_dp_sync``). The draft LM-head emits
-        ``num_speculative_steps`` rows per request, so the row capacity every
-        rank must feed is ``(max query rows // num_query_per_req) *
-        num_speculative_steps``. Publish it on the head before
-        ``_sample_sequential`` computes draft logits in this same step; without
-        a sync value the static ``lmhead_tp_capacity`` stays authoritative.
-        """
-        if not lmhead_tp_enable():
-            return
-        if num_tokens_across_dp is not None and num_tokens_across_dp.numel() > 0:
-            max_query_rows = int(num_tokens_across_dp.max().item())
-            if max_query_rows % self.num_query_per_req != 0:
-                raise ValueError(
-                    f"DSpark lmhead TP: synced draft query rows ({max_query_rows}) "
-                    f"are not divisible by num_query_per_req ({self.num_query_per_req}); "
-                    "the DP-synced capacity would desync the draft-head collectives."
-                )
-            max_reqs_across_dp = max_query_rows // self.num_query_per_req
-            self.model.lm_head._lmhead_tp_dynamic_capacity = max_reqs_across_dp * self.num_speculative_steps
-            lmhead_tp_tag_role(self.model.lm_head, f"draft-{type(self).__name__}")
-            lmhead_tp_stamp_publish(
-                self.model.lm_head,
-                source="synced_max_rows//query_per_req*spec_steps",
-                detail=f"{max_query_rows}//{self.num_query_per_req}*{self.num_speculative_steps}",
-                value=self.model.lm_head._lmhead_tp_dynamic_capacity,
-            )
-        elif hasattr(self.model.lm_head, "_lmhead_tp_dynamic_capacity"):
-            # No DP sync this round: drop the previous round's dynamic value so
-            # the static lmhead_tp_capacity stays authoritative and a stale
-            # capacity cannot be reused.
-            del self.model.lm_head._lmhead_tp_dynamic_capacity
-            lmhead_tp_stamp_publish(
-                self.model.lm_head,
-                source="static_after_drop",
-                detail=f"{getattr(self.model.lm_head, 'lmhead_tp_capacity', None)}",
-                value=getattr(self.model.lm_head, "lmhead_tp_capacity", None),
-                dynamic=False,
-            )

@@ -119,7 +119,10 @@ class LmheadTPDraftSamplingMixin:
         )
 
     def _lmhead_tp_publish_draft_capacity(
-        self, num_tokens_across_dp: torch.Tensor | None, tokens_per_req: int = 1
+        self,
+        num_tokens_across_dp: torch.Tensor | None,
+        tokens_per_req: int = 1,
+        rows_per_req: int | None = None,
     ) -> None:
         """Publish the per-step draft LM-head capacity from the DP sync.
 
@@ -133,17 +136,23 @@ class LmheadTPDraftSamplingMixin:
         reuses the target's (k+1)-rows-per-request verify sync, the
         continuations rebuild on a one-row basis), so the request count —
         not the raw synced token max — is the tightest group-uniform
-        capacity for those heads in every phase. Heads whose sample rows
-        the synced query rows already cover (DFlash/DSpark's
-        ``num_query_per_req`` rows per request) never stash and keep the
-        raw synced max. On the raw path ``tokens_per_req`` sanity-checks
-        that the synced rows are a whole number of requests. Called from
-        ``_run_model`` before this step's head call — inside the captured
-        region for FULL graphs, where the capture-time value matches the
-        capture shapes. Without a sync value the previous dynamic value is
-        dropped so the static ``lmhead_tp_capacity`` (the deliberately
-        loose load-time bound) stays authoritative. Gated on lmhead TP so
-        non-lmhead-TP runs do not pay the per-step DP-sync ``.item()``.
+        capacity for those heads in every phase (the stash path is
+        request-basis, where ``tokens_per_req`` is the head's rows per
+        request). Heads that sample off the synced query rows never stash:
+        the raw path sanity-checks via ``tokens_per_req`` that the synced
+        rows are a whole number of requests, then converts them to the
+        head's sampling basis — ``rows_per_req`` head rows per request —
+        before publishing. ``rows_per_req`` defaults to ``tokens_per_req``,
+        so heads that consume the synced rows as-is (upstream DSpark
+        builds ``num_query_per_req == num_speculative_steps``) keep the
+        raw synced max, while DFlash's k-of-(k+1) sampling publishes
+        ``k/(k+1)`` of it. Called from ``_run_model`` before this step's
+        head call — inside the captured region for FULL graphs, where the
+        capture-time value matches the capture shapes. Without a sync
+        value the previous dynamic value is dropped so the static
+        ``lmhead_tp_capacity`` (the deliberately loose load-time bound)
+        stays authoritative. Gated on lmhead TP so non-lmhead-TP runs do
+        not pay the per-step DP-sync ``.item()``.
         """
         if not lmhead_tp_enable():
             return
@@ -178,13 +187,24 @@ class LmheadTPDraftSamplingMixin:
                     f"not divisible by tokens_per_req ({tokens_per_req}); the "
                     "DP-synced capacity would desync the draft-head collectives."
                 )
-            lm_head._lmhead_tp_dynamic_capacity = max_query_rows
+            effective_rows_per_req = tokens_per_req if rows_per_req is None else rows_per_req
+            # The head can sample a different row basis than the draft's
+            # query basis (DFlash: k rows sampled of the k+1 queried), so
+            # convert the synced per-request query rows to the head's
+            # per-request sampling rows before publishing.
+            capacity = (max_query_rows // tokens_per_req) * effective_rows_per_req
+            lm_head._lmhead_tp_dynamic_capacity = capacity
             lmhead_tp_tag_role(lm_head, f"draft-{type(self).__name__}")
+            if effective_rows_per_req == tokens_per_req:
+                source, detail = "synced_max_rows", f"{max_query_rows}"
+            else:
+                source = "synced_max_rows//tokens_per_req*rows_per_req"
+                detail = f"{max_query_rows}//{tokens_per_req}*{effective_rows_per_req}"
             lmhead_tp_stamp_publish(
                 lm_head,
-                source="synced_max_rows",
-                detail=f"{max_query_rows}",
-                value=lm_head._lmhead_tp_dynamic_capacity,
+                source=source,
+                detail=detail,
+                value=capacity,
             )
         elif hasattr(lm_head, "_lmhead_tp_dynamic_capacity"):
             # No DP sync this round: drop the previous round's dynamic value
